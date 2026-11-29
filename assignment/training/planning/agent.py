@@ -153,7 +153,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
                     pred = self.encoder.rollout(torch.stack(self.frames)[None].expand(n, -1, -1),
                                                 self.encoder.action_encoder(acts), self.generate)
                 dist = (pred.float()-goal).square().sum(-1)
-                self.last_distance = dist.min(1).values if self.score == 'min' else dist[:, -1]
+                self.last_distance = dict(min=dist.min(1).values, mean=dist.mean(1)).get(self.score, dist[:, -1])
                 best = int(self.last_distance.argmin())
             self.plan = blocks[best]
             raw = np.clip(blocks[best, :self.execute].cpu().numpy()*self.a_std+self.a_mean, -1, 1)
