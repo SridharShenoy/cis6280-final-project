@@ -12,6 +12,7 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 
@@ -19,6 +20,7 @@ import numpy as np
 
 _worker = {}
 _goals = {}
+_battery = {}
 
 
 def summarize(results, target):
@@ -47,7 +49,22 @@ def code_version():
     return commit + ('-dirty' if dirty else '')
 
 
-def init_worker(counter, gpus, device='cuda'):
+def battery_level():
+    out = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True).stdout
+    m = re.search(r'(\d+)%', out)
+    return int(m.group(1)) if m else 100
+
+
+def wait_for_battery():
+    """Before an episode, block while the battery is below the low mark until it recovers to the high mark."""
+    if _battery and battery_level() < _battery['low']:
+        while battery_level() < _battery['high']:
+            time.sleep(60)
+
+
+def init_worker(counter, gpus, device='cuda', battery=None):
+    if battery:
+        _battery.update(low=battery[0], high=battery[1])
     with counter.get_lock():
         rank = counter.value
         counter.value += 1
@@ -100,6 +117,7 @@ def run_episode(job):
     from assignment.training.data.cache import STRIDE
     from assignment.training.data.signals import row_hand_parts, row_lifted
     from assignment.training.data.task import StackTaskEnv, TaskConfig
+    wait_for_battery()
     agent = make_agent(kind, checkpoint, world_model, config)
     episode_seed = seed + 1_000_000*sample_seed
     goal_frames = None
@@ -193,6 +211,8 @@ def main():
                    help='Comma-separated physical GPU ids; each worker sets CUDA_VISIBLE_DEVICES to one of them')
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--device', choices=('cuda', 'mps', 'cpu'), default='cuda')
+    p.add_argument('--battery', type=int, nargs=2, default=None, metavar=('LOW', 'HIGH'),
+                   help='macOS: before each episode, wait while battery < LOW%% until it reaches HIGH%%')
     p.add_argument('--out-dir', type=Path, default=None, help='Defaults to <checkpoint dir>/eval')
     args = p.parse_args()
     if args.kind != 'df' and args.goals is None:
@@ -208,7 +228,7 @@ def main():
     gpus = [int(g) for g in args.gpus.split(',')]
     wm = str(args.world_model) if args.world_model else None
     with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
-                             initargs=(ctx.Value('i', 0), gpus, args.device)) as pool:
+                             initargs=(ctx.Value('i', 0), gpus, args.device, args.battery)) as pool:
         for checkpoint in args.checkpoints:
             for config in map(json.loads, args.configs):
                 for sample_seed in args.sample_seeds:
