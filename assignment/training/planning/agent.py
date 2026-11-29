@@ -87,26 +87,36 @@ class GoalPlanningAgent(LatentPolicyAgent):
     Call reset(goal_frames, init_frame, seed) per episode and step(frame) every STRIDE steps.
     """
 
-    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, **kwargs):
+    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, window=0, timeout=0, score='final',
+                 keep=False, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
+        self.window, self.timeout, self.score, self.keep = window, timeout, score, keep
         self.goals = None
 
     def reset(self, goal_frames=None, init_frame=None, seed=None):
         if goal_frames is not None and init_frame is None:
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
-        self.frames, self.executed, self.index = [], [], 0
-        self.last_distance = self.goals = self.gap = None
+        self.frames, self.executed, self.index, self.since = [], [], 0, 0
+        self.last_distance = self.goals = self.gap = self.plan = None
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
             self.gap = (self.goals-prev).square().sum(-1)
 
     def goal_index(self, z):
+        """Advance past subgoals reached within tau; with window W, also jump to the nearest of the next W
+        subgoals; with timeout T, advance after T control steps on the same subgoal."""
+        start = self.index
         while self.index < len(self.goals)-1 and \
                 (z-self.goals[self.index]).square().sum() < self.tau*self.gap[self.index]:
             self.index += 1
+        if self.window:
+            self.index += int((z-self.goals[self.index:self.index+self.window+1]).square().sum(-1).argmin())
+        self.since = 0 if self.index != start else self.since+STRIDE
+        if self.timeout and self.since >= self.timeout and self.index < len(self.goals)-1:
+            self.index, self.since = self.index+1, 0
         return self.index
 
     @torch.no_grad()
@@ -129,6 +139,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
             n = self.candidates
             blocks = self.policy.sample(torch.stack(pctx)[None].expand(n, -1, -1), self.generate, self.n_steps,
                                         self.lag, self.generator)
+            if self.keep and self.plan is not None:
+                # Previous chosen chunk, shifted by the executed blocks and padded with its last block.
+                shifted = torch.cat([self.plan[self.execute:], self.plan[-1:].expand(self.execute, -1)])
+                blocks, n = torch.cat([blocks, shifted[None]]), n+1
             best = 0
             if n > 1:
                 # Pair the C-1 earlier context frames with the C-1 blocks executed after them,
@@ -138,10 +152,45 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 with self._autocast():
                     pred = self.encoder.rollout(torch.stack(self.frames)[None].expand(n, -1, -1),
                                                 self.encoder.action_encoder(acts), self.generate)
-                self.last_distance = (pred[:, -1].float()-goal).square().sum(-1)
+                dist = (pred.float()-goal).square().sum(-1)
+                self.last_distance = dist.min(1).values if self.score == 'min' else dist[:, -1]
                 best = int(self.last_distance.argmin())
+            self.plan = blocks[best]
             raw = np.clip(blocks[best, :self.execute].cpu().numpy()*self.a_std+self.a_mean, -1, 1)
             self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1)-self.a_mean)/self.a_std).to(self.device))
+        return block
+
+
+class StoppingAgent(GoalPlanningAgent):
+    """GoalPlanningAgent that requests STOP when the current tower is worth more than continuing.
+
+    A linear probe on the world-model latent gives p_k = P(tower count = k). A table fitted on
+    baseline rollouts gives V[k, b], the mean final stable count of episodes that continued from
+    count k in time bin b. STOP when sum_k p_k (k - V[k, b]) > margin.
+    """
+
+    def __init__(self, policy_path, device='cuda', stop_model=None, margin=0., **kwargs):
+        super().__init__(policy_path, device, **kwargs)
+        with np.load(stop_model) as f:
+            self.probe = {k: torch.tensor(f[k], device=device) for k in ('mu', 'sd', 'w', 'b')}
+            self.value = torch.tensor(f['value'], device=device)
+            self.bin = int(f['bin'])
+        self.margin = margin
+
+    def reset(self, goal_frames=None, init_frame=None, seed=None):
+        super().reset(goal_frames, init_frame, seed)
+        self.stop_requested, self.steps = False, 0
+
+    def stop_gain(self, z):
+        p = torch.softmax((z-self.probe['mu'])/self.probe['sd']@self.probe['w']+self.probe['b'], -1)
+        b = min(self.steps//self.bin, self.value.shape[1]-1)
+        return float(p@(torch.arange(len(p), device=p.device)-self.value[:, b]))
+
+    @torch.no_grad()
+    def step(self, frame):
+        block = super().step(frame)
+        self.stop_requested = self.stop_gain(self.frames[-1]) > self.margin
+        self.steps += STRIDE
         return block

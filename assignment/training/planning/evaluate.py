@@ -47,14 +47,16 @@ def code_version():
     return commit + ('-dirty' if dirty else '')
 
 
-def init_worker(counter, gpus):
+def init_worker(counter, gpus, device='cuda'):
     with counter.get_lock():
         rank = counter.value
         counter.value += 1
-    gpu = gpus[rank % len(gpus)]
-    os.environ['MUJOCO_GL'] = 'egl'
-    os.environ['MUJOCO_EGL_DEVICE_ID'] = str(gpu)
-    os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
+    _worker['device'] = device
+    if device == 'cuda':
+        gpu = gpus[rank % len(gpus)]
+        os.environ['MUJOCO_GL'] = 'egl'
+        os.environ['MUJOCO_EGL_DEVICE_ID'] = str(gpu)
+        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
     import torch
     torch.set_num_threads(1)
 
@@ -62,15 +64,19 @@ def init_worker(counter, gpus):
 def make_agent(kind, checkpoint, world_model, config):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
+        device = _worker.get('device', 'cuda')
         _worker.clear()
-        from assignment.training.planning.agent import GoalPlanningAgent, LatentPolicyAgent
+        _worker['device'] = device
+        from assignment.training.planning.agent import GoalPlanningAgent, LatentPolicyAgent, StoppingAgent
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
         if kind == 'df':
-            _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
+            _worker[key] = LatentPolicyAgent(checkpoint, device, **kwargs)
         elif kind == 'goal':
-            _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
+            _worker[key] = GoalPlanningAgent(checkpoint, device, **kwargs)
+        elif kind == 'stop':
+            _worker[key] = StoppingAgent(checkpoint, device, **kwargs)
         else:
             raise ValueError(kind)
     return _worker[key]
@@ -97,7 +103,7 @@ def run_episode(job):
     agent = make_agent(kind, checkpoint, world_model, config)
     episode_seed = seed + 1_000_000*sample_seed
     goal_frames = None
-    if kind == 'goal':
+    if kind != 'df':
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
     else:
@@ -110,12 +116,21 @@ def run_episode(job):
     touched = lifted = 0
     stage_steps = []
     frames, start, agent_s = [], time.time(), 0.
+    stopped = False
+    trace = dict(step=[], count=[], z=[])
     for step in range(task.horizon):
         if step % STRIDE == 0:
             frame = np.concatenate(list(env.env.render()), axis=1)
             t0 = time.time()
             block = agent.step(frame)
             agent_s += time.time()-t0
+            if hasattr(agent, 'frames'):
+                trace['step'].append(step)
+                trace['count'].append(int(info.get('count', 0)))
+                trace['z'].append(agent.frames[-1].cpu().numpy())
+            if getattr(agent, 'stop_requested', False):
+                stopped = True
+                break
             if video:
                 frames.append(frame if goal_frames is None else
                               np.concatenate([frame, goal_frames[min(agent.index, len(goal_frames)-1)]], axis=0))
@@ -132,20 +147,27 @@ def run_episode(job):
         if terminated or truncated:
             success = bool(info['success'])
             break
+    if env.env.status == 'running':
+        env.env.stop('agent_stop' if stopped else 'time_limit')
+    while env.env.status == 'finalizing':
+        env.env.finalize_step()
+    outcome = env.env.outcome()
     env.close()
     if video:
         from assignment.training.data.recording import write_video
         Path(video).parent.mkdir(parents=True, exist_ok=True)
         write_video(Path(video), [f[None] for f in frames], STRIDE)
-    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind == 'goal' else {}
-    return dict(scene_seed=seed, success=success, steps=step+1, max_placed=int(max_placed), **goal_info,
-                final_count=int(info.get('count', 0)), first_placement_step=first_placement, ground_falls=int(ground),
+    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind != 'df' else {}
+    return dict(scene_seed=seed, success=success, steps=env.steps, max_placed=int(max_placed), **goal_info,
+                final_count=int(info.get('count', 0)), stopped=stopped, trace=trace,
+                stable_count=int(outcome['scored_object_count']), stable_height_m=float(outcome['final_stable_height_m']),
+                first_placement_step=first_placement, ground_falls=int(ground),
                 grasp_steps=int(touched), lifted_steps=int(lifted), stage_steps=stage_steps, agent_s=round(agent_s, 1),
                 seconds=round(time.time()-start, 1))
 
 
 def tag(config):
-    return '_'.join(f'{k}{v}' for k, v in sorted(config.items())) or 'default'
+    return '_'.join(f'{k}{Path(v).stem if isinstance(v, str) else v}' for k, v in sorted(config.items())) or 'default'
 
 
 def main():
@@ -153,7 +175,8 @@ def main():
     p.add_argument('checkpoints', nargs='+', type=Path)
     p.add_argument('--world-model', type=Path, default=None,
                    help="Optional world-model checkpoint path (overrides info['encoder'] in the policy checkpoint)")
-    p.add_argument('--kind', choices=('df', 'goal'), default='df')
+    p.add_argument('--kind', choices=('df', 'goal', 'stop'), default='df')
+    p.add_argument('--trace', action='store_true', help='Save per-replan latents and tower counts to <name>.trace.npz')
     p.add_argument('--goals', type=Path, default=None, help='goals.npz from assignment.training.planning.goals (--kind goal)')
     p.add_argument('--configs', nargs='+', default=['{}'], help='JSON agent kwargs, e.g. {"generate": 16, "execute": 1}')
     p.add_argument('--split', default='val')
@@ -169,10 +192,11 @@ def main():
     p.add_argument('--gpus', default='0',
                    help='Comma-separated physical GPU ids; each worker sets CUDA_VISIBLE_DEVICES to one of them')
     p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--device', choices=('cuda', 'mps', 'cpu'), default='cuda')
     p.add_argument('--out-dir', type=Path, default=None, help='Defaults to <checkpoint dir>/eval')
     args = p.parse_args()
-    if args.kind == 'goal' and args.goals is None:
-        p.error('--kind goal requires --goals')
+    if args.kind != 'df' and args.goals is None:
+        p.error(f'--kind {args.kind} requires --goals')
     from assignment.training.data.signals import scene_split
     seeds, seed = [], args.start_seed
     while len(seeds) < args.scenes:
@@ -184,7 +208,7 @@ def main():
     gpus = [int(g) for g in args.gpus.split(',')]
     wm = str(args.world_model) if args.world_model else None
     with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
-                             initargs=(ctx.Value('i', 0), gpus)) as pool:
+                             initargs=(ctx.Value('i', 0), gpus, args.device)) as pool:
         for checkpoint in args.checkpoints:
             for config in map(json.loads, args.configs):
                 for sample_seed in args.sample_seeds:
@@ -203,8 +227,18 @@ def main():
                              args.goals and str(args.goals), sample_seed)
                             for i, s in enumerate(seeds)]
                     results = list(pool.map(run_episode, jobs))
+                    traces = [r.pop('trace') for r in results]
+                    if args.trace:
+                        out_dir.mkdir(parents=True, exist_ok=True)
+                        np.savez_compressed(out_dir/f'{name}.trace.npz', **{
+                            k: np.concatenate([np.asarray(t[k], np.float32 if k == 'z' else np.int64).reshape(len(t['step']), -1)
+                                               for t in traces]) for k in ('step', 'count', 'z')},
+                            episode=np.repeat(np.arange(len(traces)), [len(t['step']) for t in traces]),
+                            stable_count=np.array([r['stable_count'] for r in results]))
                     summary = summarize(results, args.target_count)
                     summary['mean_max_placed'] = float(np.mean([r['max_placed'] for r in results]))
+                    summary['mean_stable_count'] = float(np.mean([r['stable_count'] for r in results]))
+                    summary['mean_stable_height_m'] = float(np.mean([r['stable_height_m'] for r in results]))
                     report = dict(code=code_version(), kind=args.kind, policy=str(checkpoint), world_model=wm, config=config, split=args.split,
                                   goals=args.goals and str(args.goals), sample_seed=sample_seed,
                                   seeds=[seeds[0], seeds[-1]], task=task, summary=summary,
