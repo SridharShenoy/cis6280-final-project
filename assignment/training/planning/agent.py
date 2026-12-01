@@ -119,6 +119,18 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.index, self.since = self.index+1, 0
         return self.index
 
+    def progress(self, pred):
+        """Cost of each predicted trajectory: minus the subgoals it passes under the tau rule, plus its
+        closest approach to the first subgoal it does not pass, as a fraction of that subgoal's gap."""
+        idx = torch.full((len(pred),), self.index, device=pred.device)
+        near = torch.full((len(pred),), torch.inf, device=pred.device)
+        for t in range(pred.shape[1]):
+            hit = ((pred[:, t]-self.goals[idx]).square().sum(-1) < self.tau*self.gap[idx]) & (idx < len(self.goals)-1)
+            idx = idx+hit.long()
+            d = (pred[:, t]-self.goals[idx]).square().sum(-1)/self.gap[idx]
+            near = torch.where(hit, d, torch.minimum(near, d))
+        return near-1e3*(idx-self.index)
+
     @torch.no_grad()
     def _encode(self, frames):
         x = torch.from_numpy(np.ascontiguousarray(frames)).to(self.device)[:, None]
@@ -152,8 +164,11 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 with self._autocast():
                     pred = self.encoder.rollout(torch.stack(self.frames)[None].expand(n, -1, -1),
                                                 self.encoder.action_encoder(acts), self.generate)
-                dist = (pred.float()-goal).square().sum(-1)
-                self.last_distance = dict(min=dist.min(1).values, mean=dist.mean(1)).get(self.score, dist[:, -1])
+                if self.score == 'progress':
+                    self.last_distance = self.progress(pred.float())
+                else:
+                    dist = (pred.float()-goal).square().sum(-1)
+                    self.last_distance = dict(min=dist.min(1).values, mean=dist.mean(1)).get(self.score, dist[:, -1])
                 best = int(self.last_distance.argmin())
             self.plan = blocks[best]
             raw = np.clip(blocks[best, :self.execute].cpu().numpy()*self.a_std+self.a_mean, -1, 1)
